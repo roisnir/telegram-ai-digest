@@ -5,7 +5,7 @@ import asyncio
 import json
 import logging
 import argparse
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -13,13 +13,13 @@ from typing import Any
 
 import anthropic
 from telethon import TelegramClient
-from telethon.sessions import StringSession
 from pytz import UTC
 
 from alerts import (
-    AlertContext, LOCAL_TZ, alert_failed, alert_no_messages, alert_unhealthy,
-    alert_whatsapp_failed, format_window,
+    AlertContext, LOCAL_TZ, alert_delivery_failed, alert_failed, alert_no_messages,
+    alert_unhealthy, format_window,
 )
+from telegram_sender import BotSender
 
 MAX_OUTPUT_TOKENS = 64000
 OUTPUT_TOKEN_WARN_THRESHOLD = 48000  # 75% of the model's 64K output ceiling
@@ -41,15 +41,13 @@ class Config:
     target_channel: str
     html_output_dir: str
     public_base_url: str  # already rstrip('/')'d
-    # Optional: send the digest via a bot instead of the user account.
+    # Everything sent on Telegram goes through this bot, which must be an admin of
+    # TARGET_CHANNEL. None only for runs that send nothing (--dry-run, --fixture).
     bot_token: str | None = None
     # Optional operator alerting. Unset => the feature is entirely off.
-    # Accepts a numeric Telegram user id, an '@username', or the literal 'me'
-    # (the sending account's own Saved Messages).
-    # NOTE: a Telegram bot cannot open a conversation with a user. If BOT_TOKEN is
-    # set the alert is sent by the bot, which only works once the operator has
-    # messaged that bot at least once (or if ALERT_CHAT_ID is a group/channel the
-    # bot is in). Otherwise use the user session (leave BOT_TOKEN unset) or 'me'.
+    # A numeric Telegram user id or an '@username'. A bot cannot open a
+    # conversation: the person must have messaged the bot at least once, or this
+    # must be a group/channel the bot is in.
     alert_chat_id: str | None = None
     # Optional WhatsApp channel delivery, in parallel to Telegram (never instead of
     # it). Get the JID with: node scripts/wa/send.js --jid <channel invite link>
@@ -79,8 +77,13 @@ def _read_env_file(env_file: Path | str) -> dict[str, str]:
     return values
 
 
-def load_config(environ: Mapping[str, str] | None = None, env_file: Path | str = '.env') -> Config:
-    """Gather the settings for a run. ``.env`` wins over ``environ``. Nothing is written back."""
+def load_config(
+    environ: Mapping[str, str] | None = None, env_file: Path | str = '.env', sending: bool = True,
+) -> Config:
+    """Gather the settings for a run. ``.env`` wins over ``environ``. Nothing is written back.
+
+    ``sending`` is False for runs that send nothing, which don't need BOT_TOKEN.
+    """
     env = {**(os.environ if environ is None else environ), **_read_env_file(env_file)}
 
     def required(name: str) -> str:
@@ -89,7 +92,7 @@ def load_config(environ: Mapping[str, str] | None = None, env_file: Path | str =
             raise ConfigError(f"Environment variable '{name}' is not set.")
         return value
 
-    return Config(
+    config = Config(
         api_id=int(required('API_ID')),
         api_hash=required('API_HASH'),
         phone_number=required('PHONE_NUMBER'),
@@ -102,6 +105,12 @@ def load_config(environ: Mapping[str, str] | None = None, env_file: Path | str =
         alert_chat_id=env.get('ALERT_CHAT_ID'),
         whatsapp_channel_jid=env.get('WHATSAPP_CHANNEL_JID'),
     )
+    if sending and not config.bot_token:
+        raise ConfigError(
+            "BOT_TOKEN is required: all Telegram sending goes through the bot. "
+            "Set it in .env and make the bot an admin of TARGET_CHANNEL."
+        )
+    return config
 
 
 # WhatsApp delivery script; see send_whatsapp().
@@ -994,30 +1003,8 @@ async def fetch_messages(client, channel_username: str, start_date: datetime, en
         return [], {}
 
 
-async def send_whatsapp(config: Config, text: str, attempts: int = 2) -> str | None:
-    """Best-effort WhatsApp channel post. Never raises.
-
-    Off entirely when WHATSAPP_CHANNEL_JID is unset. Telegram is the
-    authoritative delivery path, so a WhatsApp failure is reported (returns the
-    reason) and the run still counts as successful.
-
-    Retried once: Baileys dies outright on a transient network timeout, which
-    escapes send.js's own reconnect handling, and the digest only runs twice a
-    day — a blip should not cost a whole post.
-    """
-    if not config.whatsapp_channel_jid:
-        return None
-    error = None
-    for attempt in range(1, attempts + 1):
-        error = await _wa_send_once(config, text)
-        if error is None:
-            return None
-        logging.warning(f"WhatsApp attempt {attempt}/{attempts} failed: {error}")
-    return error
-
-
-async def _wa_send_once(config: Config, text: str) -> str | None:
-    """One `node send.js` invocation. Returns the failure reason, or None."""
+async def send_whatsapp(config: Config, text: str) -> str | None:
+    """One `node send.js` WhatsApp channel post. Returns the failure reason, or None."""
     try:
         proc = await asyncio.create_subprocess_exec(
             'node', str(WA_SEND_SCRIPT),
@@ -1045,19 +1032,59 @@ async def _wa_send_once(config: Config, text: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# Delivery
+# ---------------------------------------------------------------------------
+
+async def deliver_digest(
+    destinations: list[tuple[str, Callable[[], Awaitable[str | None]]]],
+    alerts: AlertContext,
+    attempts: int = 2,
+) -> None:
+    """Send the digest to every destination, under one failure rule.
+
+    A destination is ``(name, send)``; ``send`` fails by raising or by returning
+    the reason. Each is retried once: a transient network blip should not cost a
+    whole post. One that still fails is alerted by name and the others still get
+    the digest. If all of them fail, raises, so the run can't report success.
+    """
+    failures: dict[str, str] = {}
+    for name, send in destinations:
+        for attempt in range(1, attempts + 1):
+            try:
+                error = await send()
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"
+            if error is None:
+                break
+            logging.warning(f"{name} attempt {attempt}/{attempts} failed: {error}")
+        else:
+            logging.error(f"{name} delivery failed: {error}")
+            failures[name] = error
+
+    if len(failures) == len(destinations):
+        # No per-destination alerts here: main() sends one for the failed run.
+        detail = "; ".join(f"{name} ({error})" for name, error in failures.items())
+        raise RuntimeError(f"Delivery failed for every destination: {detail}")
+    for name, error in failures.items():
+        await alert_delivery_failed(alerts, name, error)
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
-async def run_digest(config: Config, alerts: AlertContext) -> None:
-    """The digest pipeline. ``alerts`` gets the window and client main() needs when alerting."""
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description='Generate daily Telegram news update as HTML page.')
     parser.add_argument('--startdate', type=str, help='Start datetime YYYY-MM-DD or YYYY-MM-DD HH:MM (UTC)')
     parser.add_argument('--enddate', type=str, help='End datetime YYYY-MM-DD or YYYY-MM-DD HH:MM (UTC)')
     parser.add_argument('--dry-run', action='store_true', help='Generate HTML only, skip sending Telegram message')
     parser.add_argument('--fixture', type=str, help='Load digest from JSON fixture (skips Telegram fetch and Claude API)')
     parser.add_argument('--output', type=str, help='Write HTML to this exact path instead of HTML_OUTPUT_DIR')
-    args = parser.parse_args()
+    return parser.parse_args()
 
+
+async def run_digest(config: Config, alerts: AlertContext, args: argparse.Namespace) -> None:
+    """The digest pipeline. Sends through ``alerts.sender`` and sets the window main() alerts with."""
     def parse_dt(s: str) -> datetime:
         for fmt in ('%Y-%m-%d %H:%M', '%Y-%m-%d'):
             try:
@@ -1089,7 +1116,6 @@ async def run_digest(config: Config, alerts: AlertContext) -> None:
 
         client = TelegramClient('session', config.api_id, config.api_hash)
         await client.start(phone=config.phone_number)
-        alerts.client = client
         logging.info("Connected to Telegram")
 
         messages_by_channel: dict[str, list[str]] = {}
@@ -1142,19 +1168,16 @@ async def run_digest(config: Config, alerts: AlertContext) -> None:
     page_url = f"{config.public_base_url}/{html_path.name}" if not args.output else str(html_path)
 
     if not args.dry_run and not args.fixture:
-        target = int(config.target_channel) if config.target_channel.lstrip('-').isdigit() else config.target_channel
         message = format_telegram_message(digest, end_date, page_url)
-        if config.bot_token:
-            bot = await TelegramClient(StringSession(), config.api_id, config.api_hash).start(bot_token=config.bot_token)
-            await bot.send_message(target, message, parse_mode='html')
-            await bot.disconnect()
-        else:
-            await client.send_message(target, message, parse_mode='html')
 
-        wa_error = await send_whatsapp(config, format_whatsapp_message(digest, end_date, page_url))
-        if wa_error:
-            logging.error(wa_error)
-            await alert_whatsapp_failed(alerts, wa_error)
+        async def post_to_telegram() -> None:
+            await alerts.sender.send(config.target_channel, message, parse_mode='html')
+
+        destinations = [('Telegram', post_to_telegram)]
+        if config.whatsapp_channel_jid:
+            wa_message = format_whatsapp_message(digest, end_date, page_url)
+            destinations.append(('WhatsApp', lambda: send_whatsapp(config, wa_message)))
+        await deliver_digest(destinations, alerts)
 
     issues, coverage = check_digest_health(digest, source_map)
     if issues:
@@ -1163,25 +1186,28 @@ async def run_digest(config: Config, alerts: AlertContext) -> None:
 
     if not args.fixture:
         await client.disconnect()
-        alerts.client = None
 
 
 async def main() -> None:
     """Run the digest, alerting the operator on failure. Re-raises after alerting."""
+    args = parse_args()
     try:
-        config = load_config()
+        config = load_config(sending=not (args.dry_run or args.fixture))
     except ConfigError as e:
         # Outside the alert path on purpose: the alert target is itself config.
         logging.error(f"Configuration error: {e}")
         raise SystemExit(1)
-    alerts = AlertContext(chat_id=config.alert_chat_id, bot_token=config.bot_token, api_id=config.api_id,
-                          api_hash=config.api_hash, phone=config.phone_number)
+    sender = BotSender(config.api_id, config.api_hash, config.bot_token) if config.bot_token else None
+    alerts = AlertContext(chat_id=config.alert_chat_id, sender=sender)
     try:
-        await run_digest(config, alerts)
+        await run_digest(config, alerts, args)
     except Exception as e:
         logging.error(f"Digest run failed: {type(e).__name__}: {e}")
         await alert_failed(alerts, e)
         raise
+    finally:
+        if sender:
+            await sender.close()
 
 
 if __name__ == "__main__":

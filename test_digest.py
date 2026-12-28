@@ -7,7 +7,6 @@ import sys
 import pytest
 from datetime import datetime
 from pathlib import Path
-from functools import partial
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from pytz import UTC, timezone
 
@@ -41,11 +40,15 @@ from alerts import (
     alert_failed,
     alert_no_messages,
     alert_unhealthy,
-    alert_whatsapp_failed,
+    alert_delivery_failed,
     send_alert,
     format_window,
     format_failure_alert,
     format_health_alert,
+)
+from telegram_sender import (
+    BotSender,
+    InMemorySender,
     _coerce_chat_id,
 )
 
@@ -61,6 +64,7 @@ REQUIRED_ENV = {
     'TARGET_CHANNEL': '-1001234567890',
     'HTML_OUTPUT_DIR': '/tmp/test-digests',
     'PUBLIC_BASE_URL': 'https://example.com/digest',
+    'BOT_TOKEN': 'test-token',
 }
 
 
@@ -74,6 +78,7 @@ def make_config(**overrides) -> Config:
         target_channel='-1001234567890',
         html_output_dir='/tmp/test-digests',
         public_base_url='https://example.com/digest',
+        bot_token='test-token',
     )
     return Config(**{**base, **overrides})
 
@@ -83,6 +88,14 @@ def _never_read_a_real_config():
     """main() loads config. Every test gets a fixed one, so no .env or shell variable can leak in."""
     with patch('digest.load_config', return_value=make_config()):
         yield
+
+
+@pytest.fixture(autouse=True)
+def bot():
+    """main() sends through this instead of a real BotSender, so no test can reach Telegram."""
+    sender = InMemorySender()
+    with patch('digest.BotSender', return_value=sender):
+        yield sender
 
 
 # ---------------------------------------------------------------------------
@@ -423,7 +436,6 @@ class TestLoadConfig:
 
     def test_optional_settings_default_to_none(self):
         cfg = load_config(environ=dict(REQUIRED_ENV), env_file=MISSING_ENV_FILE)
-        assert cfg.bot_token is None
         assert cfg.alert_chat_id is None
         assert cfg.whatsapp_channel_jid is None
 
@@ -433,7 +445,19 @@ class TestLoadConfig:
         cfg = load_config(environ=environ, env_file=MISSING_ENV_FILE)
         assert (cfg.bot_token, cfg.alert_chat_id, cfg.whatsapp_channel_jid) == ('tok', '@op', '1@newsletter')
 
-    @pytest.mark.parametrize('name', list(REQUIRED_ENV))
+    @pytest.mark.parametrize('token', [None, ''])
+    def test_missing_bot_token_stops_a_run_that_sends(self, token):
+        environ = {**REQUIRED_ENV, 'BOT_TOKEN': token}
+        if token is None:
+            del environ['BOT_TOKEN']
+        with pytest.raises(ConfigError, match="BOT_TOKEN is required: all Telegram sending goes through the bot"):
+            load_config(environ=environ, env_file=MISSING_ENV_FILE)
+
+    def test_bot_token_not_needed_when_nothing_is_sent(self):
+        environ = {k: v for k, v in REQUIRED_ENV.items() if k != 'BOT_TOKEN'}
+        assert load_config(environ=environ, env_file=MISSING_ENV_FILE, sending=False).bot_token is None
+
+    @pytest.mark.parametrize('name', [n for n in REQUIRED_ENV if n != 'BOT_TOKEN'])
     def test_missing_required_setting_is_named(self, name):
         environ = {k: v for k, v in REQUIRED_ENV.items() if k != name}
         with pytest.raises(ConfigError, match=f"Environment variable '{name}' is not set"):
@@ -532,11 +556,6 @@ class TestFormatWhatsappMessage:
 class TestSendWhatsapp:
     JID = "1@newsletter"
 
-    def test_off_when_jid_unset(self):
-        with patch("asyncio.create_subprocess_exec") as spawn:
-            assert asyncio.run(send_whatsapp(make_config(), "hi")) is None
-            spawn.assert_not_called()
-
     @classmethod
     def _run(cls, proc_or_exc):
         kw = {"side_effect": proc_or_exc} if isinstance(proc_or_exc, Exception) else {"return_value": proc_or_exc}
@@ -557,21 +576,6 @@ class TestSendWhatsapp:
 
     def test_success_returns_none(self):
         assert self._run(self._proc(0)) is None
-
-    def test_transient_failure_is_retried(self):
-        # Baileys dies outright on a network timeout; the second try should win.
-        procs = [self._proc(1, b"Timed Out"), self._proc(0)]
-        with patch("asyncio.create_subprocess_exec", AsyncMock(side_effect=procs)) as spawn:
-            cfg = make_config(whatsapp_channel_jid=self.JID)
-            assert asyncio.run(send_whatsapp(cfg, "hi")) is None
-            assert spawn.call_count == 2
-
-    def test_reports_after_exhausting_attempts(self):
-        with patch("asyncio.create_subprocess_exec",
-                   AsyncMock(side_effect=lambda *a, **k: self._proc(1, b"Timed Out"))) as spawn:
-            cfg = make_config(whatsapp_channel_jid=self.JID)
-            assert "Timed Out" in asyncio.run(send_whatsapp(cfg, "hi"))
-            assert spawn.call_count == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1849,18 +1853,6 @@ class TestMainPipeline:
         mock_ac.messages.stream.assert_not_called()
         assert not (tmp_path / "out.html").exists()
 
-    def test_send_message_called_when_not_dry_run(self, tmp_path):
-        msg = _tg_msg(100, text="חדשות", dt=self.IN_WINDOW)
-        mock_tg, mock_ac = self._setup([msg])
-        output = str(tmp_path / "out.html")
-
-        with patch('digest.TelegramClient', return_value=mock_tg), \
-             patch('digest.anthropic.AsyncAnthropic', return_value=mock_ac), \
-             patch('sys.argv', ['digest.py', '--output', output] + self._DATE_ARGS):
-            asyncio.run(main())
-
-        mock_tg.send_message.assert_called_once()
-
     def _run_expecting_failure(self, tmp_path, resp):
         """Run the full pipeline with a broken Claude response; return the output path."""
         msg = _tg_msg(100, text="חדשות", dt=self.IN_WINDOW)
@@ -2067,98 +2059,36 @@ class TestAlertFormatting:
 # Alerts delivery (mocks Telethon at the network boundary)
 # ---------------------------------------------------------------------------
 
-def _bot_factory():
-    """Mock for `TelegramClient(StringSession(), ...).start(bot_token=...)`."""
-    bot = AsyncMock()
-    factory = MagicMock()
-    factory.start = AsyncMock(return_value=bot)
-    return factory, bot
-
-
-def _alerts(chat_id, *, bot_token=None, client=None):
-    return AlertContext(chat_id, bot_token=bot_token, api_id=12345, api_hash='testhash',
-                        phone='+1234567890', client=client)
-
-
 class TestAlertContext:
     def test_window_defaults_to_unknown(self):
-        assert _alerts('123').window == "unknown window"
-
-    def test_disabled_alerts_never_call_the_sender(self):
-        sender = AsyncMock()
-        ctx = AlertContext(None, sender=sender)
-        assert asyncio.run(alert_no_messages(ctx)) is False
-        sender.assert_not_called()
+        assert AlertContext('123').window == "unknown window"
 
     def test_sender_failure_is_logged_and_swallowed(self, caplog):
-        sender = AsyncMock(side_effect=RuntimeError("boom"))
-        ctx = AlertContext('123', sender=sender)
+        ctx = AlertContext('123', sender=InMemorySender(fail=1))
         with caplog.at_level('ERROR'):
-            assert asyncio.run(alert_whatsapp_failed(ctx, "wa down")) is False
+            assert asyncio.run(alert_delivery_failed(ctx, "WhatsApp", "wa down")) is False
         assert "Failed to send operator alert" in caplog.text
-        assert "Telegram delivery was fine" in caplog.text  # the alert text is still logged
+        assert "send failed" in caplog.text
+        assert "wa down" in caplog.text  # the alert we could not deliver is still logged
 
 
 class TestSendAlert:
-    def test_noop_when_chat_id_unset(self):
-        client = AsyncMock()
-        with patch('alerts.TelegramClient') as tg:
-            assert asyncio.run(send_alert(_alerts(None, client=client), "boom")) is False
-        client.send_message.assert_not_called()
-        tg.assert_not_called()
+    @pytest.mark.parametrize('chat_id', [None, ''])
+    def test_noop_when_chat_id_unset(self, chat_id):
+        sender = InMemorySender()
+        assert asyncio.run(send_alert(AlertContext(chat_id, sender=sender), "boom")) is False
+        assert sender.sent == []
 
-    def test_noop_when_chat_id_empty_string(self):
-        with patch('alerts.TelegramClient') as tg:
-            assert asyncio.run(send_alert(_alerts(''), "boom")) is False
-        tg.assert_not_called()
+    def test_sends_plain_text_to_the_alert_chat(self):
+        sender = InMemorySender()
+        assert asyncio.run(send_alert(AlertContext('@op', sender=sender), "<boom>")) is True
+        assert sender.sent == [('@op', "<boom>", None)]
 
-    def test_sends_via_bot_when_bot_token_set(self):
-        factory, bot = _bot_factory()
-        client = AsyncMock()
-        with patch('alerts.TelegramClient', return_value=factory):
-            assert asyncio.run(send_alert(_alerts('123456', bot_token='tok', client=client), "boom")) is True
-        bot.send_message.assert_awaited_once_with(123456, "boom")
-        bot.disconnect.assert_awaited_once()
-        client.send_message.assert_not_called()
-
-    def test_sends_via_supplied_user_client_without_bot_token(self):
-        client = AsyncMock()
-        with patch('alerts.TelegramClient') as tg:
-            assert asyncio.run(send_alert(_alerts('@operator', client=client), "boom")) is True
-        client.send_message.assert_awaited_once_with("@operator", "boom")
-        # The caller still owns the session it passed in.
-        client.disconnect.assert_not_called()
-        tg.assert_not_called()
-
-    def test_starts_own_user_session_when_no_client_and_no_bot(self):
-        own = AsyncMock()
-        with patch('alerts.TelegramClient', return_value=own) as tg:
-            assert asyncio.run(send_alert(_alerts('me'), "boom")) is True
-        tg.assert_called_once_with('session', 12345, 'testhash')
-        own.start.assert_awaited_once_with(phone='+1234567890')
-        own.send_message.assert_awaited_once_with("me", "boom")
-        own.disconnect.assert_awaited_once()
-
-    def test_send_failure_is_logged_and_swallowed(self, caplog):
-        client = AsyncMock()
-        client.send_message = AsyncMock(side_effect=RuntimeError("peer not found"))
+    def test_without_a_sender_the_alert_is_only_logged(self, caplog):
         with caplog.at_level('ERROR'):
-            assert asyncio.run(send_alert(_alerts('123', client=client), "boom")) is False
-        assert "Failed to send operator alert" in caplog.text
-        assert "peer not found" in caplog.text
-        assert "boom" in caplog.text  # the alert we could not deliver is still logged
-
-    def test_bot_start_failure_is_swallowed(self):
-        factory = MagicMock()
-        factory.start = AsyncMock(side_effect=RuntimeError("bad token"))
-        with patch('alerts.TelegramClient', return_value=factory):
-            assert asyncio.run(send_alert(_alerts('123', bot_token='tok'), "boom")) is False
-
-    def test_disconnect_failure_is_swallowed(self):
-        factory, bot = _bot_factory()
-        bot.disconnect = AsyncMock(side_effect=RuntimeError("already closed"))
-        with patch('alerts.TelegramClient', return_value=factory):
-            assert asyncio.run(send_alert(_alerts('123', bot_token='tok'), "boom")) is True
+            assert asyncio.run(send_alert(AlertContext('@op'), "boom")) is False
+        assert "BOT_TOKEN" in caplog.text
+        assert "boom" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -2167,8 +2097,8 @@ class TestSendAlert:
 
 class TestMainStartup:
     def test_missing_setting_exits_before_any_run_or_alert(self, caplog):
-        def real_loader():
-            return load_config(environ={}, env_file=MISSING_ENV_FILE)
+        def real_loader(**kwargs):
+            return load_config(environ={}, env_file=MISSING_ENV_FILE, **kwargs)
         with patch('digest.load_config', side_effect=real_loader), \
              patch('digest.TelegramClient') as tg, \
              patch('digest.alert_failed') as alert, \
@@ -2194,19 +2124,26 @@ class TestMainPipelineAlerts:
     _DATE_ARGS = TestMainPipeline._DATE_ARGS
     _setup     = TestMainPipeline._setup
 
-    def _run(self, argv_extra, mock_tg, mock_ac, alert_chat_id='999', dry_run=True, send_error=None):
+    def _run(self, argv_extra, mock_tg, mock_ac, alert_chat_id='999', dry_run=True, send_error=None, config=None):
         self.sent = []
+        test = self
 
-        async def record(text):
-            if send_error is not None:
-                raise send_error
-            self.sent.append(text)
+        class Recorder(InMemorySender):
+            """Records alerts apart from the digest post."""
+            async def send(self, target, text, parse_mode=None):
+                if target != alert_chat_id:
+                    return await super().send(target, text, parse_mode)
+                if send_error is not None:
+                    raise send_error
+                test.sent.append(text)
+
+        self.bot = Recorder()
 
         argv = ['digest.py'] + (['--dry-run'] if dry_run else []) + argv_extra + self._DATE_ARGS
         with patch('digest.TelegramClient', return_value=mock_tg), \
              patch('digest.anthropic.AsyncAnthropic', return_value=mock_ac), \
-             patch('digest.AlertContext', partial(AlertContext, sender=record)), \
-             patch('digest.load_config', return_value=make_config(alert_chat_id=alert_chat_id)), \
+             patch('digest.BotSender', return_value=self.bot), \
+             patch('digest.load_config', return_value=config or make_config(alert_chat_id=alert_chat_id)), \
              patch('sys.argv', argv):
             asyncio.run(main())
 
@@ -2443,15 +2380,128 @@ class TestAlertWordingGolden:
             f"Page: {output}"
         ]
 
-    def test_whatsapp_failure_alert(self, tmp_path):
-        output = str(tmp_path / "out.html")
+    def test_delivery_failure_alert(self, tmp_path):
         msgs = [_tg_msg(i, text="חדשות", dt=self.IN_WINDOW) for i in (100, 101, 102)]
         mock_tg, mock_ac = self._setup(msgs, big_news=self._big_news([100, 101, 102]))  # full coverage
+        config = make_config(alert_chat_id='999', whatsapp_channel_jid='1@newsletter')
         with patch('digest.send_whatsapp', AsyncMock(return_value="WhatsApp send timed out after 120s")):
-            self._run(['--output', output], mock_tg, mock_ac, dry_run=False)
-        # The Telegram digest post itself is not an alert; only the WhatsApp failure is.
-        mock_tg.send_message.assert_called_once()
+            self._run(['--output', str(tmp_path / "out.html")], mock_tg, mock_ac, dry_run=False,
+                      config=config)
         assert self.sent == [
-            "⚠️ WhatsApp send timed out after 120s\n"
-            "Telegram delivery was fine."
+            "⚠️ WhatsApp delivery failed.\n"
+            "WhatsApp send timed out after 120s"
         ]
+
+
+# ---------------------------------------------------------------------------
+# Digest delivery: two destinations, one failure rule
+# ---------------------------------------------------------------------------
+
+class TestDelivery:
+    JID = '1@newsletter'
+    _setup = TestMainPipeline._setup
+
+    def _run(self, tmp_path, *, whatsapp=(None,), jid=JID):
+        """A full, sending run. ``whatsapp`` is what successive WhatsApp attempts return."""
+        msg = _tg_msg(100, text="חדשות", dt=TestMainPipeline.IN_WINDOW)
+        self.user, mock_ac = self._setup([msg], big_news=[{
+            "headline": "כותרת", "summary": "סיכום", "links": ["https://t.me/testchannel/100"],
+            "section": "conflict", "source": "@testchannel", "time": "10:00",
+        }])
+        self.whatsapp = AsyncMock(side_effect=list(whatsapp))
+        argv = ['digest.py', '--output', str(tmp_path / "out.html")] + TestMainPipeline._DATE_ARGS
+        config = make_config(alert_chat_id='999', whatsapp_channel_jid=jid)
+        with patch('digest.TelegramClient', return_value=self.user), \
+             patch('digest.anthropic.AsyncAnthropic', return_value=mock_ac), \
+             patch('digest.send_whatsapp', self.whatsapp), \
+             patch('digest.load_config', return_value=config), \
+             patch('sys.argv', argv):
+            asyncio.run(main())
+
+    @staticmethod
+    def _posts(bot):
+        return [s for s in bot.sent if s[0] == '-1001234567890']
+
+    @staticmethod
+    def _alerts(bot):
+        return [text for target, text, _ in bot.sent if target == '999']
+
+    def test_digest_is_posted_by_the_bot_and_never_by_the_user_session(self, tmp_path, bot):
+        bot.close = AsyncMock()
+        self._run(tmp_path)
+        [(_, text, parse_mode)] = self._posts(bot)
+        assert parse_mode == 'html' and "כותרת" in text
+        assert self._alerts(bot) == []
+        self.user.send_message.assert_not_called()
+        self.whatsapp.assert_awaited_once()
+        bot.close.assert_awaited_once()
+
+    def test_whatsapp_is_skipped_when_no_channel_is_configured(self, tmp_path, bot):
+        self._run(tmp_path, jid=None)
+        assert len(self._posts(bot)) == 1
+        self.whatsapp.assert_not_called()
+
+    def test_telegram_is_retried_once(self, tmp_path, bot):
+        bot.fail = 1
+        self._run(tmp_path)
+        assert len(self._posts(bot)) == 1
+        assert self._alerts(bot) == []
+
+    def test_whatsapp_is_retried_once(self, tmp_path, bot):
+        self._run(tmp_path, whatsapp=("Timed Out", None))
+        assert self.whatsapp.await_count == 2
+        assert self._alerts(bot) == []
+
+    def test_telegram_failing_twice_alerts_and_whatsapp_still_gets_the_digest(self, tmp_path, bot):
+        bot.fail = 2
+        self._run(tmp_path)
+        assert self._posts(bot) == []
+        assert self._alerts(bot) == ["⚠️ Telegram delivery failed.\nRuntimeError: send failed"]
+        self.whatsapp.assert_awaited_once()
+
+    def test_whatsapp_failing_twice_alerts_and_telegram_still_gets_the_digest(self, tmp_path, bot):
+        self._run(tmp_path, whatsapp=("Timed Out", "Timed Out"))
+        assert len(self._posts(bot)) == 1
+        assert self._alerts(bot) == ["⚠️ WhatsApp delivery failed.\nTimed Out"]
+
+    @pytest.mark.parametrize('jid,whatsapp,named', [
+        (None, (), ["Telegram"]),
+        (JID, ("Timed Out", "Timed Out"), ["Telegram", "WhatsApp"]),
+    ])
+    def test_every_destination_failing_fails_the_run_with_one_alert(self, tmp_path, bot, jid, whatsapp, named):
+        bot.fail = 2
+        with pytest.raises(RuntimeError, match="every destination"):
+            self._run(tmp_path, jid=jid, whatsapp=whatsapp)
+        [alert] = self._alerts(bot)
+        assert "FAILED" in alert
+        assert all(name in alert for name in named)
+
+
+class TestBotTokenAtStartup:
+    """main() with the real loader and no BOT_TOKEN."""
+
+    _setup = TestMainPipeline._setup
+
+    def _run(self, argv):
+        environ = {k: v for k, v in REQUIRED_ENV.items() if k != 'BOT_TOKEN'}
+
+        def real_loader(**kwargs):
+            return load_config(environ=environ, env_file=MISSING_ENV_FILE, **kwargs)
+        self.user, mock_ac = self._setup([])
+        with patch('digest.load_config', side_effect=real_loader), \
+             patch('digest.TelegramClient', return_value=self.user) as tg, \
+             patch('digest.anthropic.AsyncAnthropic', return_value=mock_ac), \
+             patch('digest.BotSender') as bot_sender, \
+             patch('sys.argv', ['digest.py'] + argv):
+            asyncio.run(main())
+        bot_sender.assert_not_called()
+        return tg
+
+    def test_a_sending_run_stops_before_reading_anything(self, caplog):
+        with caplog.at_level('ERROR'), pytest.raises(SystemExit) as exc:
+            self._run([])
+        assert exc.value.code == 1
+        assert "BOT_TOKEN is required" in caplog.text
+
+    def test_dry_run_is_exempt(self):
+        self._run(['--dry-run']).assert_called_once()

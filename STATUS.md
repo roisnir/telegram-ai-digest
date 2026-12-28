@@ -16,7 +16,7 @@ The full pipeline is implemented and functional:
 | Summarise | `create_digest()` — Claude `claude-sonnet-4-6`, structured JSON output via tool use |
 | Normalize | `normalize_digest()` — validates/repairs the model's JSON output shape |
 | Publish | `build_html_page()` — self-hosted HTML page, collapsible Telegram embeds for sources |
-| Notify | `format_telegram_message()` + `client.send_message()` (or a bot, if `BOT_TOKEN` is set) |
+| Notify | `format_telegram_message()` + `deliver_digest()` — Telegram via the bot (`telegram_sender.py`), plus WhatsApp if configured |
 | Health check | `check_digest_health()` / `compute_coverage()` — flags a published digest that looks wrong |
 | Alerting | `alerts.py` (`alert_*` functions over `AlertContext`) — operator alert via `ALERT_CHAT_ID` on run failure or an unhealthy digest (#33) |
 
@@ -47,7 +47,7 @@ TARGET_CHANNEL=-1001234567890
 CLAUDE_API_KEY=
 HTML_OUTPUT_DIR=
 PUBLIC_BASE_URL=
-BOT_TOKEN=            # optional: send the digest via a bot instead of the user account
+BOT_TOKEN=            # required (except --dry-run/--fixture): all Telegram sending goes through this bot
 ALERT_CHAT_ID=        # optional: enables operator alerting, see alerts.py
 ```
 

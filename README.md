@@ -34,18 +34,19 @@ PHONE_NUMBER=<your_phone_number>
 CHANNEL_USERNAMES=channel_one,channel_two
 TARGET_CHANNEL=-1001234567890
 CLAUDE_API_KEY=<your_claude_api_key>
-BOT_TOKEN=<optional_bot_token>          # if set, the digest message is sent by this bot (must be admin of TARGET_CHANNEL); otherwise sent by the user account
+BOT_TOKEN=<your_bot_token>              # required: all Telegram sending goes through this bot (must be admin of TARGET_CHANNEL)
 HTML_OUTPUT_DIR=/var/www/digest          # local path where HTML files are written
 PUBLIC_BASE_URL=https://digest.example.com  # public URL prefix (no trailing slash)
-ALERT_CHAT_ID=me                         # optional; operator alerts (see below). Unset = alerts disabled
+ALERT_CHAT_ID=123456789                  # optional; operator alerts (see below). Unset = alerts disabled
 WHATSAPP_CHANNEL_JID=123@newsletter      # optional; also post the digest to a WhatsApp channel (see below). Unset = disabled
 ```
 
 ### 3. WhatsApp channel (optional)
 
-The digest can go to a WhatsApp channel **in parallel** to Telegram. Telegram is
-the authoritative path: if the WhatsApp send fails the run still succeeds, and
-the failure is reported through `ALERT_CHAT_ID`. Leave `WHATSAPP_CHANNEL_JID`
+The digest can go to a WhatsApp channel **in parallel** to Telegram. Both follow
+one rule: a failed send is retried once, then reported through `ALERT_CHAT_ID`,
+and the other destination still gets the digest. The run fails only if every
+destination fails. Leave `WHATSAPP_CHANNEL_JID`
 unset to turn the whole thing off.
 
 ```bash
@@ -246,31 +247,23 @@ and behaviour is identical to before.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `ALERT_CHAT_ID` | *(unset — feature off)* | Where alerts go. A numeric Telegram user id (`123456789`), an `@username`, or the literal `me` (the sending account's own Saved Messages). |
+| `ALERT_CHAT_ID` | *(unset — feature off)* | Where alerts go. A numeric Telegram user id (`123456789`) or an `@username`. |
 
 Numeric values are passed to Telethon as integers and anything else as a string,
 the same coercion `TARGET_CHANNEL` uses.
 
 ### ⚠️ A bot cannot start a conversation with you
 
-If `BOT_TOKEN` is set, alerts are sent **by the bot**, matching how the digest
-message itself is sent. Telegram does not let a bot open a chat with a user:
-the bot can only message you once **you have messaged it first** (press *Start*
-in the bot's chat). If you skip that, the alert send fails, the failure is
-logged, and the alert never reaches you — a particularly unhelpful outcome for
-a feature whose whole job is telling you when things break.
+Alerts are sent **by the bot**, like the digest itself. Telegram does not let a
+bot open a chat with a user, so `ALERT_CHAT_ID` must be either your numeric
+user id or `@username` **after you have messaged the bot** (press *Start* in the
+bot's chat), or a group/channel the bot is in. `me` does not work: it is the
+bot itself. If this is wrong, the failure is logged and the alert never reaches
+you.
 
-Three ways to get this right:
-
-1. **Message the bot once**, then set `ALERT_CHAT_ID` to your numeric user id.
-2. Leave `BOT_TOKEN` unset so alerts go over the **user session**, which can
-   message anyone (including `me`).
-3. Set `ALERT_CHAT_ID=me` — Saved Messages on the sending account. With
-   `BOT_TOKEN` set this is the *bot's* own Saved Messages, which you cannot
-   read, so `me` is only useful together with the user session.
-
-Verify your setup with `python digest.py --dry-run`: alerts fire in dry-run
-mode too, so a misconfiguration shows up before a real incident does.
+Verify your setup with `python digest.py --dry-run` (with `BOT_TOKEN` set):
+alerts fire in dry-run mode too, so a misconfiguration shows up before a real
+incident does.
 
 ### What triggers an alert
 
