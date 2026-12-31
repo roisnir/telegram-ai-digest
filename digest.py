@@ -595,9 +595,11 @@ def _digest_referenced_links(digest: dict[str, Any]) -> set[str]:
 # story as an ad is far worse than showing an ad as missing.
 _AD_MARKER_PATTERNS: list[str] = [
     r'°\s*תוכן',            # channel disclosure sigil, any "°תוכן …" variant
+    r'°\s*פרסום',
     r'תוכן\s+שיווקי',
     r'תוכן\s+ממומן',
     r'תוכן\s+פרסומי',
+    r'תוכן\s+במימון',
     r'פוסט\s+ממומן',
     r'הודעה\s+פרסומית',
     r'#\s*פרסומת',

@@ -1199,6 +1199,28 @@ class TestAdMessageClassification:
         source_map = {"https://t.me/amitsegal/1": {"text": text, "ts": 1.0}}
         assert classify_ad_messages(source_map) == set()
 
+    @pytest.mark.parametrize("marker", ["°פרסום במימון המטה**", "תוכן במימון המטה"])
+    def test_funding_disclosure_wording_marks_it_and_the_one_post_after(self, marker):
+        source_map = {
+            "https://t.me/abualiexpress/1": {"text": marker, "ts": 1.0},
+            "https://t.me/abualiexpress/2": {"text": self.AD_BODY, "ts": 2.0},
+            "https://t.me/abualiexpress/3": {"text": "דובר צה\"ל: תקיפה בג'נין", "ts": 3.0},
+        }
+        assert classify_ad_messages(source_map) == {
+            "https://t.me/abualiexpress/1",
+            "https://t.me/abualiexpress/2",
+        }
+
+    def test_news_mentioning_funding_is_not_an_ad(self):
+        text = "הממשלה אישרה תוכנית במימון משרד הביטחון"
+        source_map = {"https://t.me/amitsegal/1": {"text": text, "ts": 1.0}}
+        assert classify_ad_messages(source_map) == set()
+
+    def test_funding_disclosure_wording_deep_in_body_is_ignored(self):
+        text = "כתבה ארוכה על שוק הפרסום. " * 10 + "תוכן במימון גורמים זרים."
+        source_map = {"https://t.me/amitsegal/1": {"text": text, "ts": 1.0}}
+        assert classify_ad_messages(source_map) == set()
+
     def test_missing_and_empty_text_is_not_an_ad(self):
         source_map = {
             "https://t.me/alpha/1": {"ts": 1.0},
