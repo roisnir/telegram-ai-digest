@@ -18,9 +18,10 @@ Matches `run_digest()` in `digest.py` today:
 3. `normalize_digest()` — validates/repairs the model's JSON output shape
 4. `build_html_page()` — renders the digest as a self-hosted HTML page, with collapsible
    Telegram embeds for source messages
-5. HTML is written under `HTML_OUTPUT_DIR`; the URL is formatted by
-   `format_telegram_message()` and sent via `client.send_message()` (or a bot, if `BOT_TOKEN`
-   is set)
+5. HTML is written under `HTML_OUTPUT_DIR`; `deliver_digest()` sends it to each destination
+   (Telegram, and WhatsApp if configured), retrying once and alerting by name on failure.
+   Everything sent on Telegram goes through the bot (`telegram_sender.py`); the user session
+   only reads
 6. `check_digest_health()` / `compute_coverage()` — post-publish diagnostics (did the digest
    plausibly cover the fetched messages?)
 7. `alerts.py` — notifies the operator via `ALERT_CHAT_ID` if the run fails or
@@ -41,9 +42,13 @@ TARGET_CHANNEL=-1001234567890
 CLAUDE_API_KEY=
 HTML_OUTPUT_DIR=
 PUBLIC_BASE_URL=
-BOT_TOKEN=            # optional: send the digest via a bot instead of the user account
+BOT_TOKEN=            # required (except --dry-run/--fixture): all Telegram sending goes through this bot
 ALERT_CHAT_ID=        # optional: enables operator alerting, see alerts.py
 ```
+
+Deployment prerequisites: `BOT_TOKEN` is set, the bot is an admin of `TARGET_CHANNEL`, and
+`ALERT_CHAT_ID` is a chat the bot may message (a person who has messaged the bot, or a
+group/channel it is in).
 
 ## Agent skills
 

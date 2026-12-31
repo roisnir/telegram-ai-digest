@@ -9,27 +9,16 @@ error it reports.
 import logging
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, Awaitable
+from typing import Any
 
 from pytz import timezone
-from telethon import TelegramClient
-from telethon.sessions import StringSession
+
+from telegram_sender import BotSender
 
 LOCAL_TZ = timezone('Asia/Jerusalem')
 
 _ALERT_ERROR_MAXLEN = 400
 _UNKNOWN_WINDOW = "unknown window"
-
-
-def _coerce_chat_id(raw: str) -> int | str:
-    """Coerce a configured chat id to what Telethon expects.
-
-    Same convention as TARGET_CHANNEL: a bare (optionally negative) number is
-    passed as an int; anything else — '@username' or the literal 'me' — is
-    passed through as a string for Telethon to resolve.
-    """
-    raw = (raw or "").strip()
-    return int(raw) if raw.lstrip('-').isdigit() else raw
 
 
 def format_window(start_date: datetime | None, end_date: datetime | None) -> str:
@@ -83,21 +72,14 @@ def format_health_alert(
 class AlertContext:
     """Config and run state the alert functions need. Off entirely when ``chat_id`` is falsy.
 
-    Set ``window`` as soon as the run's window is known, and ``client`` once the
-    user session is connected. Until then alerts say "unknown window" and, if
-    there is no connected client, start their own user session.
-
-    ``sender`` replaces the Telegram delivery (tests pass a fake). Each
-    ``alert_*`` function returns True if the alert was sent.
+    Set ``window`` as soon as the run's window is known; until then alerts say
+    "unknown window". ``sender`` is the run's Telegram sender, None only when
+    there is no BOT_TOKEN (dry runs). Each ``alert_*`` function returns True if
+    the alert was sent.
     """
     chat_id: str | None
-    bot_token: str | None = None
-    api_id: int | None = None
-    api_hash: str | None = None
-    phone: str | None = None
     window: str = _UNKNOWN_WINDOW
-    client: TelegramClient | None = None
-    sender: Callable[[str], Awaitable[None]] | None = None
+    sender: BotSender | None = None
 
 
 async def alert_failed(ctx: AlertContext, error: BaseException | str, stage: str = "") -> bool:
@@ -118,17 +100,25 @@ async def alert_no_messages(ctx: AlertContext) -> bool:
     )
 
 
-async def alert_whatsapp_failed(ctx: AlertContext, wa_error: str) -> bool:
-    return await send_alert(ctx, f"⚠️ {wa_error}\nTelegram delivery was fine.")
+async def alert_delivery_failed(ctx: AlertContext, destination: str, error: str) -> bool:
+    return await send_alert(ctx, f"⚠️ {destination} delivery failed.\n{error}")
 
 
 async def send_alert(ctx: AlertContext, text: str) -> bool:
-    """Best-effort send of ``text``. Never raises."""
+    """Best-effort send of ``text``. Never raises.
+
+    Sent as plain text on purpose: the digest message uses parse_mode='html',
+    but alert bodies embed arbitrary exception text that would break HTML
+    parsing and silently drop the alert.
+    """
     if not ctx.chat_id:
         return False
-    send = ctx.sender or (lambda t: _send_telethon(ctx, t))
+    if ctx.sender is None:
+        logging.error(f"Cannot send operator alert: BOT_TOKEN is not set. Alert text was: {text}")
+        return False
     try:
-        await send(text)
+        await ctx.sender.send(ctx.chat_id, text)
+        logging.info(f"Operator alert sent to {ctx.chat_id}")
         return True
     except Exception as e:
         logging.error(
@@ -136,35 +126,3 @@ async def send_alert(ctx: AlertContext, text: str) -> bool:
             f"Alert text was: {text}"
         )
         return False
-
-
-async def _send_telethon(ctx: AlertContext, text: str) -> None:
-    """Send via the bot if BOT_TOKEN is set, else the connected user session, else a fresh one.
-
-    Sent as plain text on purpose: the digest message uses parse_mode='html',
-    but alert bodies embed arbitrary exception text that would break HTML
-    parsing and silently drop the alert.
-    """
-    bot = None
-    own_client = None
-    try:
-        target = _coerce_chat_id(ctx.chat_id)
-        if ctx.bot_token:
-            bot = await TelegramClient(StringSession(), ctx.api_id, ctx.api_hash).start(bot_token=ctx.bot_token)
-            sender = bot
-        elif ctx.client is not None:
-            sender = ctx.client
-        else:
-            own_client = TelegramClient('session', ctx.api_id, ctx.api_hash)
-            await own_client.start(phone=ctx.phone)
-            sender = own_client
-        await sender.send_message(target, text)
-        logging.info(f"Operator alert sent to {target}")
-    finally:
-        for c in (bot, own_client):
-            if c is None:
-                continue
-            try:
-                await c.disconnect()
-            except Exception as e:
-                logging.warning(f"Failed to disconnect alert client: {e}")
