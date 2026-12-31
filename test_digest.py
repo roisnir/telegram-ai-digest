@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import pytest
@@ -10,6 +11,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from pytz import UTC, timezone
 
+from digest_nav import refresh_nav
 from digest import (
     Config,
     ConfigError,
@@ -2505,3 +2507,210 @@ class TestBotTokenAtStartup:
 
     def test_dry_run_is_exempt(self):
         self._run(['--dry-run']).assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Previous / next digest navigation (#56)
+# ---------------------------------------------------------------------------
+
+def _publish(directory, stamp, body="<p>x</p>"):
+    """A published page, named the way run_digest() names it."""
+    page = directory / f"digest-{stamp}.html"
+    page.write_text(
+        f"<html><body>\n<header>\n<h1>t</h1>\n</header>\n<main>\n{body}\n</main>\n</body></html>",
+        encoding="utf-8",
+    )
+    return page
+
+
+def _nav_links(page):
+    """(href, visible text) of every navigation link on the page, in document order."""
+    return [
+        (href, re.sub(r"<[^>]+>", " ", inner).strip())
+        for href, inner in re.findall(
+            r'<a class="(?:prev|next)" href="([^"]+)">(.*?)</a>', page.read_text(encoding="utf-8")
+        )
+    ]
+
+
+class TestDigestNav:
+
+    def test_ordinary_page_links_both_neighbours_at_top_and_bottom(self, tmp_path):
+        _publish(tmp_path, "2026-12-30-0700")
+        page = _publish(tmp_path, "2026-12-30-1900")
+        _publish(tmp_path, "2026-12-31-0700")
+
+        refresh_nav(tmp_path)
+
+        links = [
+            ("digest-2026-12-30-0700.html", "→ העדכון הקודם 30.12, בוקר"),
+            ("digest-2026-12-31-0700.html", "העדכון הבא ← 31.12, בוקר"),
+        ]
+        assert _nav_links(page) == links * 2
+        text = page.read_text(encoding="utf-8")
+        top = text.index("</header>") < text.index("<nav") < text.index("<main>")
+        assert top and text.rindex("<nav") > text.index("</main>")
+
+    def test_newest_links_to_the_archive_instead_of_next(self, tmp_path):
+        _publish(tmp_path, "2026-12-30-1900")
+        newest = _publish(tmp_path, "2026-12-31-0700")
+
+        refresh_nav(tmp_path)
+
+        assert _nav_links(newest)[:2] == [
+            ("digest-2026-12-30-1900.html", "→ העדכון הקודם 30.12, ערב"),
+            ("/archive/", "לארכיון כל העדכונים"),
+        ]
+
+    def test_oldest_has_no_previous(self, tmp_path):
+        oldest = _publish(tmp_path, "2026-12-30-1900")
+        _publish(tmp_path, "2026-12-31-0700")
+
+        refresh_nav(tmp_path)
+
+        assert _nav_links(oldest) == [("digest-2026-12-31-0700.html", "העדכון הבא ← 31.12, בוקר")] * 2
+
+    def test_only_page_has_just_the_archive_link(self, tmp_path):
+        page = _publish(tmp_path, "2026-12-31-0700")
+
+        refresh_nav(tmp_path)
+
+        assert _nav_links(page) == [("/archive/", "לארכיון כל העדכונים")] * 2
+
+    def test_links_skip_gaps_and_files_that_are_not_digests(self, tmp_path):
+        first = _publish(tmp_path, "2026-12-01-0700")
+        _publish(tmp_path, "2026-12-09-1900")
+        (tmp_path / "latest.html").symlink_to("digest-2026-12-09-1900.html")
+        (tmp_path / "apartments.html").write_text("<header></header><main></main>")
+
+        refresh_nav(tmp_path)
+
+        assert _nav_links(first)[0][0] == "digest-2026-12-09-1900.html"
+        assert (tmp_path / "apartments.html").read_text() == "<header></header><main></main>"
+        assert (tmp_path / "latest.html").is_symlink()
+
+    def test_publishing_a_new_digest_turns_the_archive_link_into_next(self, tmp_path):
+        previous = _publish(tmp_path, "2026-12-30-1900")
+        refresh_nav(tmp_path)
+        _publish(tmp_path, "2026-12-31-0700")
+
+        refresh_nav(tmp_path)
+
+        assert [href for href, _ in _nav_links(previous)] == ["digest-2026-12-31-0700.html"] * 2
+
+    def test_second_refresh_changes_nothing(self, tmp_path):
+        pages = [_publish(tmp_path, "2026-12-30-1900"), _publish(tmp_path, "2026-12-31-0700")]
+        refresh_nav(tmp_path)
+        before = [(p.read_bytes(), p.stat().st_ino) for p in pages]
+
+        refresh_nav(tmp_path)
+
+        assert [(p.read_bytes(), p.stat().st_ino) for p in pages] == before
+
+    def test_only_the_block_is_added_and_permissions_and_mtime_are_kept(self, tmp_path):
+        page = _publish(tmp_path, "2026-12-30-1900")
+        original = page.read_bytes().replace(b"\n", b"\r\n")
+        page.write_bytes(original)
+        page.chmod(0o640)
+        os.utime(page, ns=(1_700_000_000_123_456_789, 1_700_000_000_123_456_789))
+
+        refresh_nav(tmp_path)
+
+        block = rb"\n<!-- digest-nav:start -->.*?<!-- digest-nav:end -->"
+        assert re.sub(block, b"", page.read_bytes(), flags=re.S) == original
+        assert page.stat().st_mode & 0o777 == 0o640
+        assert page.stat().st_mtime_ns == 1_700_000_000_123_456_789
+        assert list(tmp_path.iterdir()) == [page]
+
+    @pytest.mark.parametrize("content", [
+        "<html><body>no landmarks</body></html>",
+        "<header></header><header></header><main></main>",
+        "<header></header><main></main></main>",
+        "<header></header><!-- digest-nav:start --><main></main>",
+    ])
+    def test_page_with_unexpected_structure_is_left_alone(self, tmp_path, caplog, content):
+        odd = tmp_path / "digest-2026-12-30-1900.html"
+        odd.write_text(content)
+        good = _publish(tmp_path, "2026-12-31-0700")
+
+        refresh_nav(tmp_path)
+
+        assert odd.read_text() == content
+        assert odd.name in caplog.text
+        assert _nav_links(good)
+
+    def test_digest_added_between_two_updates_both_neighbours(self, tmp_path):
+        older = _publish(tmp_path, "2026-12-30-0700")
+        newer = _publish(tmp_path, "2026-12-31-0700")
+        far = _publish(tmp_path, "2026-12-29-0700")
+        refresh_nav(tmp_path)
+        far_before = far.read_bytes()
+        _publish(tmp_path, "2026-12-30-1900")
+
+        refresh_nav(tmp_path, around="digest-2026-12-30-1900.html")
+
+        assert _nav_links(older)[1][0] == "digest-2026-12-30-1900.html"
+        assert _nav_links(newer)[0][0] == "digest-2026-12-30-1900.html"
+        assert len(_nav_links(tmp_path / "digest-2026-12-30-1900.html")) == 4
+        assert far.read_bytes() == far_before
+
+
+class TestDigestNavInPipeline:
+    """main() keeps the published pages linked."""
+
+    IN_WINDOW  = TestMainPipeline.IN_WINDOW
+    _DATE_ARGS = TestMainPipeline._DATE_ARGS
+    _setup     = TestMainPipeline._setup
+    PAGE       = "digest-2026-05-13-1500.html"  # --enddate 12:00 UTC is 15:00 in Israel
+
+    def _run(self, tmp_path, argv):
+        mock_tg, mock_ac = self._setup([_tg_msg(100, text="חדשות", dt=self.IN_WINDOW)])
+        with patch('digest.TelegramClient', return_value=mock_tg) as tg, \
+             patch('digest.anthropic.AsyncAnthropic', return_value=mock_ac) as ac, \
+             patch('digest.load_config', return_value=make_config(html_output_dir=str(tmp_path))), \
+             patch('sys.argv', ['digest.py'] + argv):
+            asyncio.run(main())
+        return tg, ac
+
+    def test_new_digest_is_linked_both_ways_before_it_is_sent(self, tmp_path, bot):
+        previous = _publish(tmp_path, "2026-05-12-1900")
+        linked_when_sent = []
+        send = bot.send
+
+        async def spy(*args, **kwargs):
+            linked_when_sent.append((_nav_links(tmp_path / self.PAGE), _nav_links(previous)))
+            await send(*args, **kwargs)
+        bot.send = spy
+
+        self._run(tmp_path, self._DATE_ARGS)
+
+        [(new_links, previous_links)] = linked_when_sent
+        assert new_links[0][0] == previous.name
+        assert previous_links[0][0] == self.PAGE
+
+    def test_failed_refresh_still_sends_the_digest(self, tmp_path, bot, caplog):
+        with patch('digest.refresh_nav', side_effect=OSError("disk full")):
+            self._run(tmp_path, self._DATE_ARGS)
+
+        assert len(bot.sent) == 1
+        assert "disk full" in caplog.text
+
+    def test_output_path_leaves_the_published_pages_alone(self, tmp_path):
+        previous = _publish(tmp_path, "2026-05-12-1900")
+        original = previous.read_bytes()
+        output = tmp_path / "out.html"
+
+        self._run(tmp_path, ['--dry-run', '--output', str(output)] + self._DATE_ARGS)
+
+        assert previous.read_bytes() == original
+        assert "digest-nav" not in output.read_text()
+
+    def test_refresh_nav_flag_refreshes_every_page_and_contacts_nothing(self, tmp_path, bot):
+        pages = [_publish(tmp_path, f"2026-12-{day}-0700") for day in (10, 11, 12, 13)]
+
+        tg, ac = self._run(tmp_path, ['--refresh-nav'])
+
+        assert all(_nav_links(page) for page in pages)
+        tg.assert_not_called()
+        ac.assert_not_called()
+        assert bot.sent == []
