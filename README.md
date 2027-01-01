@@ -233,6 +233,24 @@ The script will:
 3. Write an HTML digest file to `HTML_OUTPUT_DIR`.
 4. Send the public URL to the target Telegram channel (skipped with `--dry-run`).
 
+## Previous / Next Links
+
+Every page in `HTML_OUTPUT_DIR` links to the previous and next digest, ordered by
+the date and time in its filename; the newest links to `/archive/` instead of
+"next". Publishing a digest updates its neighbours. The links sit between
+`<!-- digest-nav:start -->` and `<!-- digest-nav:end -->`; nothing else in a page
+is changed. Runs with `--output` leave the published pages alone.
+
+To refresh every page (for pages published before this feature, or after deleting
+a digest):
+
+```bash
+python digest.py --refresh-nav   # no Telegram or Claude calls
+```
+
+If the pages belong to root, run it in the container: the `docker run` command
+above, with `python digest.py --refresh-nav` after the image name.
+
 ## Operator Alerts
 
 The script runs unattended from cron, so a failed or degraded run is otherwise

@@ -12,7 +12,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY digest.py alerts.py telegram_sender.py ./
+COPY digest.py digest_nav.py alerts.py telegram_sender.py ./
 
 # Optional WhatsApp delivery. Inert unless WHATSAPP_CHANNEL_JID is set, but node
 # and the Baileys deps have to be in the image for that switch to do anything.

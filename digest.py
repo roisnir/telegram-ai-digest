@@ -19,6 +19,7 @@ from alerts import (
     AlertContext, LOCAL_TZ, alert_delivery_failed, alert_failed, alert_no_messages,
     alert_unhealthy, format_window,
 )
+from digest_nav import refresh_nav, time_of_day_label
 from telegram_sender import BotSender
 
 MAX_OUTPUT_TOKENS = 64000
@@ -175,10 +176,6 @@ def normalize_digest(data: dict[str, Any]) -> dict[str, Any]:
             normalized.append(item)
         data[key] = normalized
     return data
-
-
-def time_of_day_label(hour: int) -> str:
-    return "בוקר" if hour < 13 else "ערב"
 
 
 def _local_end_date(end_date: datetime) -> datetime:
@@ -1080,6 +1077,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--dry-run', action='store_true', help='Generate HTML only, skip sending Telegram message')
     parser.add_argument('--fixture', type=str, help='Load digest from JSON fixture (skips Telegram fetch and Claude API)')
     parser.add_argument('--output', type=str, help='Write HTML to this exact path instead of HTML_OUTPUT_DIR')
+    parser.add_argument('--refresh-nav', action='store_true', help='Refresh the previous/next links on every published page and exit')
     return parser.parse_args()
 
 
@@ -1167,6 +1165,13 @@ async def run_digest(config: Config, alerts: AlertContext, args: argparse.Namesp
     logging.info(f"HTML digest saved: {html_path}")
     page_url = f"{config.public_base_url}/{html_path.name}" if not args.output else str(html_path)
 
+    if not args.output:
+        try:
+            refresh_nav(html_path.parent, around=html_path.name)
+        except Exception as e:
+            # Missing links must not cost the reader a digest.
+            logging.error(f"Could not update the digest navigation: {type(e).__name__}: {e}")
+
     if not args.dry_run and not args.fixture:
         message = format_telegram_message(digest, end_date, page_url)
 
@@ -1192,11 +1197,14 @@ async def main() -> None:
     """Run the digest, alerting the operator on failure. Re-raises after alerting."""
     args = parse_args()
     try:
-        config = load_config(sending=not (args.dry_run or args.fixture))
+        config = load_config(sending=not (args.dry_run or args.fixture or args.refresh_nav))
     except ConfigError as e:
         # Outside the alert path on purpose: the alert target is itself config.
         logging.error(f"Configuration error: {e}")
         raise SystemExit(1)
+    if args.refresh_nav:
+        refresh_nav(config.html_output_dir)
+        return
     sender = BotSender(config.api_id, config.api_hash, config.bot_token) if config.bot_token else None
     alerts = AlertContext(chat_id=config.alert_chat_id, sender=sender)
     try:

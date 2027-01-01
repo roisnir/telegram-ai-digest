@@ -21,7 +21,10 @@ Matches `run_digest()` in `digest.py` today:
 5. HTML is written under `HTML_OUTPUT_DIR`; `deliver_digest()` sends it to each destination
    (Telegram, and WhatsApp if configured), retrying once and alerting by name on failure.
    Everything sent on Telegram goes through the bot (`telegram_sender.py`); the user session
-   only reads
+   only reads. Before sending, `refresh_nav()` (`digest_nav.py`) updates the previous/next links
+   on the new page and its two neighbours; a failure there is logged and the digest still goes out.
+   `python digest.py --refresh-nav` refreshes every published page and exits (run it after deleting
+   a digest)
 6. `check_digest_health()` / `compute_coverage()` — post-publish diagnostics (did the digest
    plausibly cover the fetched messages?)
 7. `alerts.py` — notifies the operator via `ALERT_CHAT_ID` if the run fails or
