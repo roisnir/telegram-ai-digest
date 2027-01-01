@@ -24,6 +24,8 @@ from telegram_sender import BotSender
 
 MAX_OUTPUT_TOKENS = 64000
 OUTPUT_TOKEN_WARN_THRESHOLD = 48000  # 75% of the model's 64K output ceiling
+# How long after a post with text a post without one still belongs to it.
+TEXTLESS_ATTACH_MAX_SECONDS = 10 * 60
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
@@ -617,33 +619,62 @@ def _is_ad_marker(text: str | None) -> bool:
     return bool(head) and bool(_AD_MARKER_RE.search(head))
 
 
+def _has_text(text: str | None) -> bool:
+    """True when there is at least one letter or digit, so "#" is not text."""
+    return any(c.isalnum() for c in text or "")
+
+
+def _by_channel_in_time_order(source_map: dict) -> list[list[str]]:
+    by_channel: dict[str, list[str]] = {}
+    for link in source_map:
+        by_channel.setdefault(_channel_of_link(link), []).append(link)
+    return [
+        sorted(links, key=lambda l: source_map[l].get("ts", float('inf')))
+        for links in by_channel.values()
+    ]
+
+
+def _followed_posts(source_map: dict) -> dict[str, str]:
+    """Map each post without text to the post with text it follows: the last one
+    before it in the same channel, at most ``TEXTLESS_ATTACH_MAX_SECONDS`` earlier.
+    """
+    followed: dict[str, str] = {}
+    for ordered in _by_channel_in_time_order(source_map):
+        previous = None
+        for link in ordered:
+            if _has_text(source_map[link].get("text")):
+                previous = link
+            elif previous and (source_map[link].get("ts", 0) - source_map[previous].get("ts", 0)
+                               <= TEXTLESS_ATTACH_MAX_SECONDS):
+                followed[link] = previous
+    return followed
+
+
 def classify_ad_messages(source_map: dict) -> set[str]:
     """Return the links of Source Messages that are Ad Messages (see CONTEXT.md).
 
-    Two deliberately conservative rules:
+    Three deliberately conservative rules:
 
     1. the message opens with a sponsorship disclosure marker
        (``_AD_MARKER_PATTERNS``); or
     2. it is the message posted immediately after such a marker in the same
        channel — the channels usually post the marker and the ad body as two
-       consecutive messages, so a marker-only match under-counts by ~half.
+       consecutive messages, so a marker-only match under-counts by ~half; or
+    3. it has no text and follows one of the above (``_followed_posts``).
 
     Rule 2 never chains: only the single message right after a marker is taken,
     so a real story two posts later is never swallowed. Ordering is by ``ts``
     within each channel, so it behaves the same for fixtures and live data.
     """
     ads: set[str] = set()
-    by_channel: dict[str, list[str]] = {}
-    for link in source_map:
-        by_channel.setdefault(_channel_of_link(link), []).append(link)
-    for links in by_channel.values():
-        ordered = sorted(links, key=lambda l: source_map.get(l, {}).get("ts", float('inf')))
+    for ordered in _by_channel_in_time_order(source_map):
         after_marker = False
         for link in ordered:
-            is_marker = _is_ad_marker(source_map.get(link, {}).get("text"))
+            is_marker = _is_ad_marker(source_map[link].get("text"))
             if is_marker or after_marker:
                 ads.add(link)
             after_marker = is_marker
+    ads.update([link for link, previous in _followed_posts(source_map).items() if previous in ads])
     return ads
 
 
@@ -691,6 +722,60 @@ def compute_coverage(digest: dict[str, Any], source_map: dict) -> dict[str, Any]
         "real_covered": sum(1 for link in real_links if link in referenced),
         "real_total": len(real_links),
     }
+
+
+_TEXTLESS_HEADLINES = {"photo": "תמונה", "video": "סרטון"}
+
+
+def attach_textless_posts(digest: dict[str, Any], source_map: dict) -> dict[str, Any]:
+    """Return ``digest`` with each non-ad post without text placed in it.
+
+    It joins the first story holding the post it follows (``_followed_posts``);
+    if there is none, it becomes its own ``minor_news`` item.
+    """
+    big, minor = (
+        [{**item, "links": list(item.get("links", []))} for item in digest.get(key, [])]
+        for key in ("big_news", "minor_news")
+    )
+    story_of: dict[str, dict] = {}
+    # Sections of the posts the model itself placed. "deep" is left out, so a
+    # one-liner doesn't land among the long reads.
+    placed: dict[str, str] = {}
+    for item in big + minor:
+        for link in item["links"]:
+            story_of.setdefault(link, item)
+            if item.get("section") in ("conflict", "politics", "world"):
+                placed.setdefault(link, item["section"])
+
+    def section_for(link: str) -> str:
+        """Section of the placed post closest in time in the same channel."""
+        ts = source_map[link].get("ts", 0)
+        nearby = [
+            (abs(source_map[other].get("ts", 0) - ts), source_map[other].get("ts", 0), section)
+            for other, section in placed.items()
+            if other in source_map and _channel_of_link(other) == _channel_of_link(link)
+        ]
+        return min(nearby)[2] if nearby else "world"
+
+    followed = _followed_posts(source_map)
+    ads = classify_ad_messages(source_map)
+    for link in _ordered_links(list(source_map), source_map):
+        post = source_map[link]
+        if _has_text(post.get("text")) or link in story_of or link in ads:
+            continue
+        story = story_of.get(followed.get(link))
+        if story:
+            story["links"].append(link)
+            continue
+        minor.append({
+            # A document has neither a media headline nor, usually, any text.
+            "headline": _TEXTLESS_HEADLINES.get(post.get("media_type")) or post.get("text") or "קובץ",
+            "links": [link],
+            "section": section_for(link),
+            "source": f"@{_channel_of_link(link)}",
+            "time": post.get("time", ""),
+        })
+    return {**digest, "big_news": big, "minor_news": minor}
 
 
 def check_digest_health(
@@ -921,6 +1006,9 @@ def build_channel_sources(messages, channel_username: str) -> tuple[list[str], d
     messages that share a ``grouped_id``; visually they are a single post and any
     member's embed renders the whole album. Collapse each ``grouped_id`` to one
     source so an album is counted and embedded once, not once per media item.
+
+    A post without text gives the model nothing to write about: it is kept in
+    ``source_map`` but left out of ``message_strings``.
     """
     posts: list[dict] = []
     group_idx: dict[int, int] = {}
@@ -963,15 +1051,14 @@ def build_channel_sources(messages, channel_username: str) -> tuple[list[str], d
     source_map: dict = {}
     for post in reversed(posts):  # oldest-first for the Claude prompt
         link = f"https://t.me/{channel_username}/{post['id']}"
-        if post["media_type"] == 'video':
-            content = post["text"] or "[סרטון]"
-            msg_str = f"[{post['time']}] [VIDEO: {_format_duration(post['video_duration'])}] {content}\nLink: {link}"
-        elif post["media_type"] == 'photo':
-            content = post["text"] or "[תמונה]"
-            msg_str = f"[{post['time']}] [IMAGE] {content}\nLink: {link}"
-        else:
-            msg_str = f"[{post['time']}] {post['text']}\nLink: {link}"
-        message_strings.append(msg_str)
+        if _has_text(post["text"]):
+            if post["media_type"] == 'video':
+                msg_str = f"[{post['time']}] [VIDEO: {_format_duration(post['video_duration'])}] {post['text']}\nLink: {link}"
+            elif post["media_type"] == 'photo':
+                msg_str = f"[{post['time']}] [IMAGE] {post['text']}\nLink: {link}"
+            else:
+                msg_str = f"[{post['time']}] {post['text']}\nLink: {link}"
+            message_strings.append(msg_str)
         source_map[link] = {
             "text": post["text"],
             "media_type": post["media_type"],
@@ -995,7 +1082,7 @@ async def fetch_messages(client, channel_username: str, start_date: datetime, en
                 continue
             raw.append(message)
         message_strings, source_map = build_channel_sources(raw, channel_username)
-        logging.info(f"Fetched {len(message_strings)} messages from @{channel_username}")
+        logging.info(f"Fetched {len(source_map)} messages from @{channel_username}")
         return message_strings, source_map
     except Exception as e:
         logging.error(f"Error fetching from @{channel_username}: {e}")
@@ -1152,6 +1239,7 @@ async def run_digest(config: Config, alerts: AlertContext, args: argparse.Namesp
             await client.disconnect()
             raise SystemExit(1)
 
+    digest = attach_textless_posts(digest, source_map)
     html_content = build_html_page(digest, source_map, end_date)
 
     if args.output:
