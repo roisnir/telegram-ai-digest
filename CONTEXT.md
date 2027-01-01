@@ -12,7 +12,7 @@ The raw Telegram message as returned by Telethon — text, media type, duration 
 A significant story: AI-generated headline + 2–3 sentence Hebrew summary. Max 3 per section. Displayed with full treatment: heading, meta, summary, and an expandable source message bubble.
 
 ### Minor News (עדכונים קטנים)
-A smaller update: headline only (no AI summary). All input messages not classified as big_news become minor_news. Displayed as a compact list, each item expandable to show the source message bubble.
+A smaller update: headline only (no AI summary). All input messages not classified as big_news become minor_news. A non-ad post with text that the model skips is added back in code as its own Minor News item: its first line as the headline, in the Section of the covered post closest in time in the same channel (never `deep`; `world` if there is none). Displayed as a compact list, each item expandable to show the source message bubble.
 
 ### Section
 One of four topical buckets every item is classified into:
@@ -41,4 +41,4 @@ A Source Message that is sponsored content rather than news — the source chann
 An Ad Message is expected to be uncovered, so the Coverage Check counts it apart from a real story the model dropped. Detection is deliberately narrow: an ad shown as a missing story is a harmless false alarm, while a real story hidden as an ad is a silent loss.
 
 ### Coverage Check (בדיקת כיסוי)
-The diagnostics block at the foot of every page. Reports the raw figure (all Source Messages covered / total, kept so older pages stay comparable) alongside the adjusted content figure that excludes Ad Messages, lists the two groups of uncovered messages separately, and warns in red when real content went uncovered.
+The diagnostics block at the foot of every page. Reports the raw figure (all Source Messages covered / total, kept so older pages stay comparable) alongside the adjusted content figure that excludes Ad Messages, lists the two groups of uncovered messages separately, and warns in red when real content went uncovered. Skipped posts with text are added back before the check (see Minor News), so what remains uncovered has no usable text. The operator is alerted when more than 20% of the non-ad posts had to be added back.

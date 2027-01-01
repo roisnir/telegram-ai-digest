@@ -24,6 +24,8 @@ from telegram_sender import BotSender
 
 MAX_OUTPUT_TOKENS = 64000
 OUTPUT_TOKEN_WARN_THRESHOLD = 48000  # 75% of the model's 64K output ceiling
+# Share of the non-ad posts that may be added back before the operator is alerted.
+RESTORED_SHARE_ALERT_LIMIT = 0.2
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
@@ -693,15 +695,79 @@ def compute_coverage(digest: dict[str, Any], source_map: dict) -> dict[str, Any]
     }
 
 
+_MARKDOWN_LINK_RE = re.compile(r'\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)')
+_URL_RE = re.compile(r'(?:https?://|www\.|\bt\.me/)\S+')
+_MARKDOWN_MARK_RE = re.compile(r'\*\*|__|~~|\|\||`')
+_HEADLINE_MAX_CHARS = 120
+
+
+def _has_text(text: str | None) -> bool:
+    """True when there is at least one letter or digit."""
+    return any(c.isalnum() for c in text or "")
+
+
+def _headline_of(text: str | None) -> str:
+    """The first line with text, without Markdown marks or link addresses; '' if none."""
+    for line in (text or "").splitlines():
+        line = _URL_RE.sub("", _MARKDOWN_LINK_RE.sub(r"\1", line))
+        line = _MARKDOWN_MARK_RE.sub("", line).strip()
+        if _has_text(line):
+            if len(line) > _HEADLINE_MAX_CHARS:
+                return line[:_HEADLINE_MAX_CHARS].rstrip() + "…"
+            return line
+    return ""
+
+
+def restore_skipped_posts(digest: dict[str, Any], source_map: dict) -> dict[str, Any]:
+    """Return ``digest`` with every non-ad post the model skipped added to ``minor_news``."""
+    # Sections of the posts the model itself placed. "deep" is left out, so a
+    # one-liner doesn't land among the long reads.
+    placed: dict[str, str] = {}
+    for item in digest.get("big_news", []) + digest.get("minor_news", []):
+        if item.get("section") in ("conflict", "politics", "world"):
+            for link in item.get("links", []):
+                placed.setdefault(link, item["section"])
+
+    def section_for(link: str) -> str:
+        ts = source_map[link].get("ts", 0)
+        nearby = [
+            (abs(source_map[other].get("ts", 0) - ts), source_map[other].get("ts", 0), section)
+            for other, section in placed.items()
+            if other in source_map and _channel_of_link(other) == _channel_of_link(link)
+        ]
+        return min(nearby)[2] if nearby else "world"
+
+    added = []
+    for link in compute_coverage(digest, source_map)["uncovered_real"]:
+        post = source_map[link]
+        headline = _headline_of(post.get("text"))
+        if not headline:
+            continue
+        added.append({
+            "headline": headline,
+            "links": [link],
+            "section": section_for(link),
+            "source": f"@{_channel_of_link(link)}",
+            "time": post.get("time", ""),
+        })
+    logging.info("Added back %s posts the model skipped", len(added))
+    return {
+        **digest,
+        "minor_news": digest.get("minor_news", []) + added,
+        "_diagnostics": {**digest.get("_diagnostics", {}), "restored": len(added)},
+    }
+
+
 def check_digest_health(
     digest: dict[str, Any],
     source_map: dict,
 ) -> tuple[list[str], dict[str, Any]]:
     """Return (issues, coverage) for a digest that is about to be published.
 
-    ``issues`` is empty for a healthy digest. Two independent signals: at
+    ``issues`` is empty for a healthy digest. Three independent signals: at
     least one non-ad source message missing from the digest (Ad Messages are
-    expected to be skipped, so they don't count), and an empty ``big_news``
+    expected to be skipped, so they don't count), too large a share of posts
+    added back by ``restore_skipped_posts``, and an empty ``big_news``
     section despite there being source messages at all (a model that reports
     no big stories out of a full inbox is itself suspicious — a genuinely
     unparseable ``big_news`` field, like the shape of the 2026-08-28 incident,
@@ -715,6 +781,12 @@ def check_digest_health(
         if missed_real > 0:
             noun = "message" if missed_real == 1 else "messages"
             issues.append(f"{missed_real} non-ad {noun} missing from the digest")
+        restored = digest.get("_diagnostics", {}).get("restored", 0)
+        if restored > cov["real_total"] * RESTORED_SHARE_ALERT_LIMIT:
+            issues.append(
+                f"{restored} of {cov['real_total']} non-ad posts were skipped by the model "
+                "and added back"
+            )
         if not digest.get("big_news"):
             issues.append(f"no big_news stories despite {total} source messages")
     return issues, cov
@@ -1152,6 +1224,7 @@ async def run_digest(config: Config, alerts: AlertContext, args: argparse.Namesp
             await client.disconnect()
             raise SystemExit(1)
 
+    digest = restore_skipped_posts(digest, source_map)
     html_content = build_html_page(digest, source_map, end_date)
 
     if args.output:

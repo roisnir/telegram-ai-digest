@@ -16,18 +16,19 @@ Matches `run_digest()` in `digest.py` today:
 1. `fetch_messages()` — Telethon, per channel, over the configured date window
 2. `create_digest()` — Claude API (`claude-sonnet-4-6`), structured JSON digest via tool use
 3. `normalize_digest()` — validates/repairs the model's JSON output shape
-4. `build_html_page()` — renders the digest as a self-hosted HTML page, with collapsible
+4. `restore_skipped_posts()` — adds each non-ad post with text that the model skipped to Minor News
+5. `build_html_page()` — renders the digest as a self-hosted HTML page, with collapsible
    Telegram embeds for source messages
-5. HTML is written under `HTML_OUTPUT_DIR`; `deliver_digest()` sends it to each destination
+6. HTML is written under `HTML_OUTPUT_DIR`; `deliver_digest()` sends it to each destination
    (Telegram, and WhatsApp if configured), retrying once and alerting by name on failure.
    Everything sent on Telegram goes through the bot (`telegram_sender.py`); the user session
    only reads. Before sending, `refresh_nav()` (`digest_nav.py`) updates the previous/next links
    on the new page and its two neighbours; a failure there is logged and the digest still goes out.
    `python digest.py --refresh-nav` refreshes every published page and exits (run it after deleting
    a digest)
-6. `check_digest_health()` / `compute_coverage()` — post-publish diagnostics (did the digest
+7. `check_digest_health()` / `compute_coverage()` — post-publish diagnostics (did the digest
    plausibly cover the fetched messages?)
-7. `alerts.py` — notifies the operator via `ALERT_CHAT_ID` if the run fails or
+8. `alerts.py` — notifies the operator via `ALERT_CHAT_ID` if the run fails or
    `check_digest_health()` flags the published digest as wrong (#33). Every alert is built and
    sent there; add a new alert kind as an `alert_*` function taking an `AlertContext`
 

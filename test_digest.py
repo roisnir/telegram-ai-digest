@@ -35,6 +35,7 @@ from digest import (
     main,
     DIGEST_TOOL,
     check_digest_health,
+    restore_skipped_posts,
     LOCAL_TZ,
 )
 from alerts import (
@@ -2041,6 +2042,87 @@ class TestCheckDigestHealth:
         assert cov["total"] == 0
 
 
+def _post(text="t", ts=0.0, time="08:00"):
+    return {"text": text, "media_type": None, "video_duration": None,
+            "external_links": [], "time": time, "ts": ts}
+
+
+def _item(*ids, section="conflict"):
+    return {"headline": "h", "section": section,
+            "links": [f"https://t.me/ch/{i}" for i in ids]}
+
+
+class TestRestoreSkippedPosts:
+    def test_skipped_post_is_added_once_and_coverage_is_complete(self):
+        source_map = {"https://t.me/ch/1": _post(),
+                      "https://t.me/ch/2": _post("בנט שותק.\nעוד פרטים", ts=60.0, time="08:01")}
+        digest = {"big_news": [_item(1)], "minor_news": []}
+
+        result = restore_skipped_posts(digest, source_map)
+
+        assert result["minor_news"] == [{
+            "headline": "בנט שותק.", "links": ["https://t.me/ch/2"],
+            "section": "conflict", "source": "@ch", "time": "08:01",
+        }]
+        assert compute_coverage(result, source_map)["uncovered"] == []
+
+    @staticmethod
+    def _restore(timestamps, minor_news):
+        source_map = {f"https://t.me/ch/{i}": _post(ts=ts) for i, ts in timestamps.items()}
+        result = restore_skipped_posts({"big_news": [], "minor_news": minor_news}, source_map)
+        return [(i["links"][0].rsplit("/", 1)[1], i["section"])
+                for i in result["minor_news"][len(minor_news):]]
+
+    def test_section_comes_from_the_covered_post_closest_in_time(self):
+        added = self._restore({1: 0, 2: 90, 3: 100},
+                              [_item(1, section="conflict"), _item(3, section="politics")])
+        assert added == [("2", "politics")]
+
+    def test_on_a_tie_the_earlier_post_decides(self):
+        added = self._restore({1: 0, 2: 50, 3: 100},
+                              [_item(3, section="politics"), _item(1, section="conflict")])
+        assert added == [("2", "conflict")]
+
+    def test_a_long_read_does_not_decide_the_section(self):
+        added = self._restore({1: 0, 2: 90, 3: 100},
+                              [_item(1, section="politics"), _item(3, section="deep")])
+        assert added == [("2", "politics")]
+
+    def test_another_channel_does_not_decide_so_the_default_is_world(self):
+        source_map = {"https://t.me/other/1": _post(), "https://t.me/ch/2": _post()}
+        digest = {"big_news": [{"headline": "h", "section": "conflict",
+                                "links": ["https://t.me/other/1"]}], "minor_news": []}
+        result = restore_skipped_posts(digest, source_map)
+        assert result["minor_news"][0]["section"] == "world"
+
+    def test_added_posts_go_last_oldest_first_and_do_not_decide_for_each_other(self):
+        # 2 lands next to 1; 3 is closer to 2 than to 4, but 2 was not placed by the model.
+        added = self._restore({3: 80, 2: 40, 1: 0, 4: 140},
+                              [_item(1, section="conflict"), _item(4, section="politics")])
+        assert added == [("2", "conflict"), ("3", "politics")]
+
+    @pytest.mark.parametrize("text,headline", [
+        ("🔴🔴\n\nמיד: ידיעה", "מיד: ידיעה"),
+        ("**__דחוף__**: ~~ישן~~ `חדש` ||סוד||", "דחוף: ישן חדש סוד"),
+        ("[לכתבה המלאה](https://x.co/a_(b)) עכשיו", "לכתבה המלאה עכשיו"),
+        ("https://x.co/a__b\nבנט שותק https://t.me/ch/5", "בנט שותק"),
+        ("א" * 120, "א" * 120),
+        ("א" * 121, "א" * 120 + "…"),
+    ])
+    def test_headline_is_the_first_line_with_text_without_markup(self, text, headline):
+        result = restore_skipped_posts({"minor_news": []}, {"https://t.me/ch/1": _post(text)})
+        assert [i["headline"] for i in result["minor_news"]] == [headline]
+
+    @pytest.mark.parametrize("text", ["", "🔥🔥 !!!", "https://x.co/a", "°תוכן שיווקי מודעה"])
+    def test_ads_and_posts_without_text_are_not_added(self, text):
+        result = restore_skipped_posts({"minor_news": []}, {"https://t.me/ch/1": _post(text)})
+        assert result["minor_news"] == []
+
+    def test_complete_digest_is_unchanged(self):
+        digest = {"big_news": [_item(1)], "minor_news": []}
+        result = restore_skipped_posts(digest, {"https://t.me/ch/1": _post()})
+        assert (result["big_news"], result["minor_news"]) == ([_item(1)], [])
+
 class TestAlertFormatting:
     def test_failure_alert_has_type_message_and_window(self):
         err = ValueError("Your credit balance is too low")
@@ -2242,7 +2324,9 @@ class TestMainPipelineAlerts:
 
     # -- coverage triggers ------------------------------------------------
     def test_missing_non_ad_message_alerts(self, tmp_path):
-        msgs = [_tg_msg(i, text="חדשות", dt=self.IN_WINDOW) for i in (100, 101, 102)]
+        msgs = [_tg_msg(100, text="חדשות", dt=self.IN_WINDOW)]
+        # Captionless photos are not added back, so they stay missing.
+        msgs += [_tg_msg(i, photo=True, dt=self.IN_WINDOW) for i in (101, 102)]
         mock_tg, mock_ac = self._setup(msgs, big_news=self._big_news([100]))  # 2 of 3 missing
         output = str(tmp_path / "out.html")
 
@@ -2333,6 +2417,46 @@ class TestMainPipelineAlerts:
         assert "Failed to send operator alert" in caplog.text
 
 
+class TestMainPipelineRestoredPosts:
+    IN_WINDOW  = TestMainPipeline.IN_WINDOW
+    _DATE_ARGS = TestMainPipeline._DATE_ARGS
+    _setup     = TestMainPipeline._setup
+    _run       = TestMainPipelineAlerts._run
+    _link      = staticmethod(TestMainPipelineAlerts._link)
+    _big_news  = TestMainPipelineAlerts._big_news
+
+    def _run_skipping(self, skipped, tmp_path):
+        msgs = [_tg_msg(100 + i, text=f"ידיעה {i}", dt=self.IN_WINDOW) for i in range(10)]
+        mock_tg, mock_ac = self._setup(msgs, big_news=self._big_news(range(100, 110 - skipped)))
+        out = tmp_path / "out.html"
+        self._run(['--output', str(out)], mock_tg, mock_ac)
+        return out.read_text(encoding='utf-8')
+
+    @pytest.mark.parametrize("skipped", [1, 2])  # 2 of 10 is exactly the limit
+    def test_a_few_skipped_posts_are_published_without_an_alert(self, skipped, tmp_path, caplog):
+        with caplog.at_level(logging.INFO):
+            page = self._run_skipping(skipped, tmp_path)
+        assert "<summary>ידיעה 9</summary>" in page
+        assert "כל ההודעות סוקרו בעדכון" in page
+        assert f"Added back {skipped} posts" in caplog.text
+        assert self.sent == []
+
+    def test_more_than_the_limit_alerts(self, tmp_path):
+        self._run_skipping(3, tmp_path)
+        assert len(self.sent) == 1
+        assert "3 of 10 non-ad posts were skipped by the model" in self.sent[0]
+
+    def test_fixture_without_diagnostics(self, tmp_path):
+        fixture = json.loads((REPO_ROOT / "tests/fixtures/sample_digest.json").read_text(encoding='utf-8'))
+        fixture["digest"]["minor_news"] = []
+        path = tmp_path / "fixture.json"
+        path.write_text(json.dumps(fixture), encoding='utf-8')
+        out = tmp_path / "out.html"
+        with patch('sys.argv', ['digest.py', '--fixture', str(path), '--output', str(out)]):
+            asyncio.run(main())
+        assert "כל ההודעות סוקרו בעדכון" in out.read_text(encoding='utf-8')
+
+
 # ---------------------------------------------------------------------------
 # Alert wording — golden strings. Pin the exact text of every operator alert so
 # the alerts consolidation can't change a byte of what the operator reads.
@@ -2393,7 +2517,9 @@ class TestAlertWordingGolden:
 
     def test_unhealthy_alert(self, tmp_path):
         output = str(tmp_path / "out.html")
-        msgs = [_tg_msg(i, text="חדשות", dt=self.IN_WINDOW) for i in (100, 101, 102)]
+        msgs = [_tg_msg(100, text="חדשות", dt=self.IN_WINDOW)]
+        # Captionless photos are not added back, so they stay missing.
+        msgs += [_tg_msg(i, photo=True, dt=self.IN_WINDOW) for i in (101, 102)]
         mock_tg, mock_ac = self._setup(msgs, big_news=self._big_news([100]))  # 2 of 3 missing
         self._run(['--output', output], mock_tg, mock_ac)
         assert self.sent == [
