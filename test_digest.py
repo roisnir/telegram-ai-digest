@@ -35,6 +35,7 @@ from digest import (
     main,
     DIGEST_TOOL,
     check_digest_health,
+    attach_textless_posts,
     LOCAL_TZ,
 )
 from alerts import (
@@ -1005,6 +1006,24 @@ class TestBuildChannelSourcesAlbums:
         assert "ישן" in strings[0] and "חדש" in strings[1]
 
 
+class TestTextlessPostsLeftOutOfModelInput:
+    @pytest.mark.parametrize("text", ["", "#", "🔥🔥 !!!"])
+    def test_post_without_letters_or_digits_is_kept_but_not_sent(self, text):
+        strings, source_map = build_channel_sources([_tg_msg(1, text=text, photo=True)], "ch")
+        assert strings == []
+        assert list(source_map) == ["https://t.me/ch/1"]
+
+    def test_one_word_caption_is_sent(self):
+        strings, _ = build_channel_sources([_tg_msg(1, text="לבנון", photo=True)], "ch")
+        assert len(strings) == 1
+
+    def test_album_with_a_caption_on_any_photo_is_sent(self):
+        msgs = [_tg_msg(2, grouped_id=5, photo=True),
+                _tg_msg(1, text="כותרת", grouped_id=5, photo=True)]
+        strings, _ = build_channel_sources(msgs, "ch")
+        assert len(strings) == 1
+
+
 # ---------------------------------------------------------------------------
 # build_html_page — chronological embed ordering (issue: sort by time)
 # ---------------------------------------------------------------------------
@@ -1233,6 +1252,21 @@ class TestAdMessageClassification:
 
     def test_empty_source_map(self):
         assert classify_ad_messages({}) == set()
+
+
+class TestTextlessPostAfterAnAd:
+    @pytest.mark.parametrize("gap,is_ad", [(600.0, True), (601.0, False)])
+    def test_photo_after_the_ad_body_is_part_of_the_ad_within_ten_minutes(self, gap, is_ad):
+        source_map = _ch(p1=_post("°תוכן שיווקי", ts=0.0), p2=_post("כרית לילדים", ts=1.0),
+                         p3=_post(ts=1.0 + gap))
+        assert ("https://t.me/ch/3" in classify_ad_messages(source_map)) is is_ad
+
+        result = attach_textless_posts({"big_news": [], "minor_news": []}, source_map)
+        assert (result["minor_news"] == []) is is_ad
+
+    def test_photo_straight_after_the_marker_is_still_an_ad(self):
+        source_map = _ch(p1=_post("°תוכן שיווקי"), p2=_post(ts=3600.0))
+        assert "https://t.me/ch/2" in classify_ad_messages(source_map)
 
 
 class TestComputeCoverage:
@@ -2041,6 +2075,101 @@ class TestCheckDigestHealth:
         assert cov["total"] == 0
 
 
+def _post(text="", ts=0.0, media_type="photo"):
+    return {"text": text, "media_type": media_type, "video_duration": None,
+            "external_links": [], "time": "08:00", "ts": ts}
+
+
+def _story(*ids, section="conflict"):
+    return {"headline": "h", "section": section,
+            "links": [f"https://t.me/ch/{i}" for i in ids]}
+
+
+def _ch(**posts):
+    """source_map for channel "ch": p1=_post(...) -> https://t.me/ch/1."""
+    return {f"https://t.me/ch/{key[1:]}": post for key, post in posts.items()}
+
+
+class TestAttachTextlessPosts:
+    @staticmethod
+    def _attach(source_map, *minor_news, big_news=()):
+        digest = {"big_news": list(big_news), "minor_news": list(minor_news)}
+        return attach_textless_posts(digest, source_map)
+
+    @staticmethod
+    def _ids(item):
+        return [int(link.rsplit("/", 1)[1]) for link in item["links"]]
+
+    def test_exactly_ten_minutes_after_joins_the_story(self):
+        source_map = _ch(p1=_post("ידיעה"), p2=_post("#", ts=600.0))
+        result = self._attach(source_map, big_news=[_story(1)])
+        assert self._ids(result["big_news"][0]) == [1, 2]
+        assert result["minor_news"] == []
+
+    def test_just_over_ten_minutes_gets_its_own_line(self):
+        source_map = _ch(p1=_post("ידיעה"), p2=_post(ts=601.0))
+        result = self._attach(source_map, _story(1))
+        assert self._ids(result["minor_news"][0]) == [1]
+        assert result["minor_news"][1] == {
+            "headline": "תמונה", "links": ["https://t.me/ch/2"],
+            "section": "conflict", "source": "@ch", "time": "08:00",
+        }
+
+    def test_the_first_of_several_stories_gets_it(self):
+        source_map = _ch(p1=_post("ידיעה"), p2=_post(ts=1.0))
+        result = self._attach(source_map, _story(1), big_news=[_story(1)])
+        assert self._ids(result["big_news"][0]) == [1, 2]
+        assert self._ids(result["minor_news"][0]) == [1]
+
+    def test_a_series_is_measured_from_the_post_with_text(self):
+        source_map = _ch(p1=_post("ידיעה"), p2=_post(ts=300.0), p3=_post(ts=600.0),
+                         p4=_post(ts=900.0))
+        result = self._attach(source_map, _story(1))
+        assert self._ids(result["minor_news"][0]) == [1, 2, 3]
+        assert self._ids(result["minor_news"][1]) == [4]
+
+    def test_never_to_a_later_post_or_across_channels(self):
+        source_map = {**_ch(p2=_post(ts=500.0), p3=_post("מאוחר", ts=501.0)),
+                      "https://t.me/other/1": _post("ידיעה", ts=499.0)}
+        other = {"headline": "h", "section": "politics", "links": ["https://t.me/other/1"]}
+        result = self._attach(source_map, other, _story(3))
+        assert [i["links"] for i in result["minor_news"][:2]] == [
+            ["https://t.me/other/1"], ["https://t.me/ch/3"]]
+        assert self._ids(result["minor_news"][2]) == [2]
+
+    def test_after_a_skipped_post_gets_its_own_line_and_the_post_stays_missing(self):
+        source_map = _ch(p1=_post("ידיעה"), p2=_post(ts=60.0, media_type="video"))
+        result = self._attach(source_map)
+        assert [(i["headline"], self._ids(i), i["section"]) for i in result["minor_news"]] == [
+            ("סרטון", [2], "world")]
+        assert compute_coverage(result, source_map)["uncovered"] == ["https://t.me/ch/1"]
+
+    @pytest.mark.parametrize("text,media_type,headline", [
+        ("🔥🔥", None, "🔥🔥"),
+        ("", "document", "קובץ"),
+    ])
+    def test_headline_without_photo_or_video(self, text, media_type, headline):
+        result = self._attach(_ch(p1=_post(text, media_type=media_type)))
+        assert [i["headline"] for i in result["minor_news"]] == [headline]
+
+    def test_section_comes_from_the_closest_placed_post_and_never_deep(self):
+        source_map = _ch(p1=_post("א", ts=0.0), p2=_post("ב", ts=5000.0),
+                         p3=_post("ג", ts=5500.0), p4=_post(ts=6200.0))
+        result = self._attach(source_map, _story(1, section="conflict"),
+                              _story(2, section="politics"), _story(3, section="deep"))
+        assert result["minor_news"][-1]["section"] == "politics"
+
+    def test_photo_already_in_a_story_leaves_the_digest_unchanged(self):
+        source_map = _ch(p1=_post("ידיעה"), p2=_post(ts=1.0))
+        result = self._attach(source_map, _story(1, 2))
+        assert (result["big_news"], result["minor_news"]) == ([], [_story(1, 2)])
+
+    def test_input_digest_is_not_modified(self):
+        digest = {"big_news": [_story(1)], "minor_news": []}
+        attach_textless_posts(digest, _ch(p1=_post("ידיעה"), p2=_post(ts=1.0)))
+        assert digest == {"big_news": [_story(1)], "minor_news": []}
+
+
 class TestAlertFormatting:
     def test_failure_alert_has_type_message_and_window(self):
         err = ValueError("Your credit balance is too low")
@@ -2331,6 +2460,36 @@ class TestMainPipelineAlerts:
                           send_error=RuntimeError("chat not found"))
 
         assert "Failed to send operator alert" in caplog.text
+
+
+class TestMainPipelineTextlessPosts:
+    IN_WINDOW  = TestMainPipeline.IN_WINDOW
+    _DATE_ARGS = TestMainPipeline._DATE_ARGS
+    _setup     = TestMainPipeline._setup
+    _run       = TestMainPipelineAlerts._run
+    _link      = staticmethod(TestMainPipelineAlerts._link)
+    _big_news  = TestMainPipelineAlerts._big_news
+
+    def test_a_digest_whose_only_gap_is_a_photo_does_not_alert(self, tmp_path):
+        msgs = [_tg_msg(101, photo=True, dt=self.IN_WINDOW),
+                _tg_msg(100, text="חדשות", dt=self.IN_WINDOW)]
+        mock_tg, mock_ac = self._setup(msgs, big_news=self._big_news([100]))
+        out = tmp_path / "out.html"
+        self._run(['--output', str(out)], mock_tg, mock_ac)
+
+        assert self.sent == []
+        assert 'data-telegram-post="testchannel/101"' in out.read_text(encoding='utf-8')
+        prompt = mock_ac.messages.stream.call_args.kwargs["messages"][0]["content"]
+        assert "testchannel/101" not in prompt
+
+    def test_a_window_with_only_photos_publishes_nothing(self, tmp_path):
+        mock_tg, mock_ac = self._setup([_tg_msg(100, photo=True, dt=self.IN_WINDOW)])
+        out = tmp_path / "out.html"
+        self._run(['--output', str(out)], mock_tg, mock_ac)
+
+        mock_ac.messages.stream.assert_not_called()
+        assert not out.exists()
+        assert len(self.sent) == 1 and "No digest published" in self.sent[0]
 
 
 # ---------------------------------------------------------------------------
