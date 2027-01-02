@@ -21,4 +21,4 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run tests
-        run: python -m pytest test_digest.py -v
+        run: python -m pytest test_digest.py test_deploy.py -v

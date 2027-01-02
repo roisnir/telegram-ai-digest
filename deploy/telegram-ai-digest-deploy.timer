@@ -1,0 +1,9 @@
+[Unit]
+Description=Deploy telegram-ai-digest if origin/main moved (timer)
+
+[Timer]
+OnCalendar=*:0/2
+Persistent=true
+
+[Install]
+WantedBy=timers.target
