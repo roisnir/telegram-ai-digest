@@ -166,36 +166,18 @@ volume and the `WHATSAPP_CHANNEL_JID` line to run without WhatsApp.
 
 ## Scheduling with crontab
 
-Create a wrapper script at `/opt/telegram-news-digest/run.sh`:
+On the production server every merge to `main` ships by itself: see
+[`deploy/README.md`](deploy/README.md) for how it works, how to see deploys, and how to roll back.
 
-```bash
-#!/bin/bash
-IMAGE=telegram-ai-digest:latest
-IMAGE_HASH=$(docker image inspect "$IMAGE" --format '{{.Id}}')
-
-docker run --rm \
-  -e DIGEST_IMAGE_HASH="$IMAGE_HASH" \
-  -v /opt/telegram-news-digest/.env:/app/.env:ro \
-  -v /opt/telegram-news-digest/session.session:/app/session.session \
-  -v /opt/telegram-news-digest/wa-auth:/app/scripts/wa/auth \
-  -v /var/www/digest:/var/www/digest \
-  "$IMAGE" >> /var/log/digest.log 2>&1
-```
-
-The container then logs a line like
-`Docker image: tag=... hash=sha256:ab12... branch=main commit=9f3c470` at the start of every run.
-
-Make it executable:
-
-```bash
-chmod +x /opt/telegram-news-digest/run.sh
-```
-
-Then add a single short line to your crontab (`crontab -e`):
+Cron calls the wrapper `deploy/run.sh`, which the deploy installs to
+`/opt/telegram-news-digest/run.sh` (edit it in the repo, not there). It runs the image tag given:
 
 ```cron
-0 7,19 * * * /opt/telegram-news-digest/run.sh
+0 7,19 * * * /opt/telegram-news-digest/run.sh prod
 ```
+
+The container logs a line like
+`Docker image: tag=... hash=sha256:ab12... branch=main commit=9f3c470` at the start of every run.
 
 > **Note:** The times are in the server's local timezone. If your server runs UTC and you want 07:00 and 19:00 Israel time (UTC+3), use `0 4,16 * * *` instead (adjust for DST as needed).
 

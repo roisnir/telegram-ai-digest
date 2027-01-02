@@ -56,6 +56,11 @@ Deployment prerequisites: `BOT_TOKEN` is set, the bot is an admin of `TARGET_CHA
 `ALERT_CHAT_ID` is a chat the bot may message (a person who has messaged the bot, or a
 group/channel it is in).
 
+## Deployment
+Every merge to `main` goes live by itself (`deploy/README.md`: log, rollback, retry). A change that
+needs anything else done at deploy time (a one-time refresh, a data migration, a manual step) must
+add a file under `deploy/steps/` in the same PR. A new module must be added to the Dockerfile `COPY`.
+
 ## Agent skills
 
 ### Issue tracker

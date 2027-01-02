@@ -1,0 +1,6 @@
+[Unit]
+Description=Deploy telegram-ai-digest if origin/main moved
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash %h/.telegram-ai-digest/repo/deploy/deploy.sh

@@ -29,6 +29,7 @@ The full pipeline is implemented and functional:
 | `test_digest.py` | Unit/integration tests |
 | `conftest.py` | Pytest env-var fixtures |
 | `Dockerfile` | Production image (`python:3.12-slim`) |
+| `deploy/` | Auto-deploy of `main`, and the cron wrapper `run.sh` |
 | `build.sh` | Builds the Docker image; refuses to build from a dirty git tree |
 | `scripts/` | Auxiliary scripts (e.g. `browser-qa/` — Puppeteer QA for the rendered HTML) |
 | `CONTEXT.md` | Domain glossary |
@@ -69,25 +70,8 @@ docker run --rm \
 
 ## Scheduled runs (crontab)
 
-A wrapper script at `/opt/telegram-news-digest/run.sh` keeps the crontab entry short:
-
-```bash
-#!/bin/bash
-IMAGE=telegram-ai-digest:latest
-IMAGE_HASH=$(docker image inspect "$IMAGE" --format '{{.Id}}')
-
-docker run --rm \
-  -e DIGEST_IMAGE_HASH="$IMAGE_HASH" \
-  -v /opt/telegram-news-digest/.env:/app/.env:ro \
-  -v /opt/telegram-news-digest/session.session:/app/session.session \
-  "$IMAGE" >> /var/log/digest.log 2>&1
-```
-
-Crontab entry (runs at 07:00 and 19:00 server time):
-
-```
-0 7,19 * * * /opt/telegram-news-digest/run.sh
-```
+Cron runs `/opt/telegram-news-digest/run.sh prod` (source: `deploy/run.sh`) at 07:00 and 19:00 server
+time. Merges to `main` ship by themselves by moving the `prod` image tag: see `deploy/README.md`.
 
 ## Known limitations / not yet done
 
